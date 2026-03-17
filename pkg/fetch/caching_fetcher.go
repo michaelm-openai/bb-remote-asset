@@ -68,7 +68,8 @@ func (cf *cachingFetcher) FetchBlob(ctx context.Context, req *remoteasset.FetchB
 
 	// Cache Miss
 	// Fetch from wrapped fetcher
-	response, err := cf.fetcher.FetchBlob(ctx, req)
+	fetchCtx, cachePolicy := withCachePolicy(ctx)
+	response, err := cf.fetcher.FetchBlob(fetchCtx, req)
 	if err != nil {
 		errAsStatus := status.Convert(err)
 		return nil, status.Errorf(
@@ -79,6 +80,9 @@ func (cf *cachingFetcher) FetchBlob(ctx context.Context, req *remoteasset.FetchB
 		)
 	}
 	if response.Status.Code != 0 {
+		return response, nil
+	}
+	if cachePolicy.noStore {
 		return response, nil
 	}
 
@@ -181,7 +185,8 @@ func (cf *cachingFetcher) FetchDirectory(ctx context.Context, req *remoteasset.F
 
 	// Cache Miss
 	// Fetch from wrapped fetcher
-	response, err := cf.fetcher.FetchDirectory(ctx, req)
+	fetchCtx, cachePolicy := withCachePolicy(ctx)
+	response, err := cf.fetcher.FetchDirectory(fetchCtx, req)
 	if err != nil {
 		errAsStatus := status.Convert(err)
 		return nil, status.Errorf(
@@ -190,6 +195,9 @@ func (cf *cachingFetcher) FetchDirectory(ctx context.Context, req *remoteasset.F
 			errAsStatus.Message(),
 			errors.Join(allCachingErrors...),
 		)
+	}
+	if cachePolicy.noStore {
+		return response, nil
 	}
 
 	// Cache fetched blob with single URI

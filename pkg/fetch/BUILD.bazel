@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "auth_headers.go",
         "authorizing_fetcher.go",
+        "cache_policy.go",
         "caching_fetcher.go",
         "error_fetcher.go",
         "fetcher.go",

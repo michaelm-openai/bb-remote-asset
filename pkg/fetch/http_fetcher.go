@@ -156,6 +156,7 @@ func (hf *httpFetcher) downloadBlob(ctx context.Context, uri string, digestFunct
 		log.Printf("Error downloading blob with URI %s: %v", uri, resp.StatusCode)
 		return buffer.NewBufferFromError(status.Errorf(codes.Internal, "HTTP request failed with status %#v", resp.Status)), bb_digest.BadDigest
 	}
+	markResponseNoStore(ctx, resp.Header)
 
 	// Compute the Digest
 	bodyBytes, err := io.ReadAll(resp.Body)

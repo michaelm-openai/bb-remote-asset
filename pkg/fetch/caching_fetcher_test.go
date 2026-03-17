@@ -1,7 +1,10 @@
 package fetch_test
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -49,7 +52,7 @@ func TestFetchBlobCaching(t *testing.T) {
 
 	t.Run("Success", func(t *testing.T) {
 		backendGetCall := backend.EXPECT().Get(ctx, refDigest).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "Blob not found")))
-		fetchBlobCall := mockFetcher.EXPECT().FetchBlob(ctx, request).Return(&remoteasset.FetchBlobResponse{
+		fetchBlobCall := mockFetcher.EXPECT().FetchBlob(gomock.Any(), request).Return(&remoteasset.FetchBlobResponse{
 			Status:     status.New(codes.OK, "Success!").Proto(),
 			Uri:        uri,
 			BlobDigest: blobDigest,
@@ -70,7 +73,7 @@ func TestFetchBlobCaching(t *testing.T) {
 
 	t.Run("Failure", func(t *testing.T) {
 		backendGetCall := backend.EXPECT().Get(ctx, gomock.Any()).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "Blob not found")))
-		mockFetcher.EXPECT().FetchBlob(ctx, request).Return(nil, status.Error(codes.NotFound, "Not Found!")).After(backendGetCall)
+		mockFetcher.EXPECT().FetchBlob(gomock.Any(), request).Return(nil, status.Error(codes.NotFound, "Not Found!")).After(backendGetCall)
 		_, err := cachingFetcher.FetchBlob(ctx, request)
 		require.NotNil(t, err)
 	})
@@ -107,7 +110,7 @@ func TestFetchDirectoryCaching(t *testing.T) {
 
 	t.Run("Success", func(t *testing.T) {
 		backendGetCall := backend.EXPECT().Get(ctx, refDigest).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "Directory not found")))
-		fetchDirectoryCall := mockFetcher.EXPECT().FetchDirectory(ctx, request).Return(&remoteasset.FetchDirectoryResponse{
+		fetchDirectoryCall := mockFetcher.EXPECT().FetchDirectory(gomock.Any(), request).Return(&remoteasset.FetchDirectoryResponse{
 			Status:              status.New(codes.OK, "Success!").Proto(),
 			Uri:                 uri,
 			RootDirectoryDigest: dirDigest,
@@ -128,7 +131,7 @@ func TestFetchDirectoryCaching(t *testing.T) {
 
 	t.Run("Failure", func(t *testing.T) {
 		backendGetCall := backend.EXPECT().Get(ctx, gomock.Any()).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "Directory not found")))
-		mockFetcher.EXPECT().FetchDirectory(ctx, request).Return(nil, status.Error(codes.NotFound, "Not Found!")).After(backendGetCall)
+		mockFetcher.EXPECT().FetchDirectory(gomock.Any(), request).Return(nil, status.Error(codes.NotFound, "Not Found!")).After(backendGetCall)
 		_, err := cachingFetcher.FetchDirectory(ctx, request)
 		require.NotNil(t, err)
 	})
@@ -269,7 +272,7 @@ func TestFetchBlobVolatileQualifiersIgnored(t *testing.T) {
 		Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
 	mockFetcher.
 		EXPECT().
-		FetchBlob(ctx, req1).
+		FetchBlob(gomock.Any(), req1).
 		After(getMiss).
 		Return(&remoteasset.FetchBlobResponse{
 			Status:     status.New(codes.OK, "fetched").Proto(),
@@ -309,7 +312,7 @@ func TestFetchBlobVolatileQualifiersIgnored(t *testing.T) {
 		Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
 	mockFetcher.
 		EXPECT().
-		FetchBlob(ctx, req3).
+		FetchBlob(gomock.Any(), req3).
 		After(getMiss).
 		Return(&remoteasset.FetchBlobResponse{
 			Status:     status.New(codes.OK, "fetched").Proto(),
@@ -326,6 +329,62 @@ func TestFetchBlobVolatileQualifiersIgnored(t *testing.T) {
 		})
 	_, err = cachingFetcher.FetchBlob(ctx, req3)
 	require.NoError(t, err)
+}
+
+func TestCachingFetcherSkipsCacheWhenHTTPResponseIsNoStore(t *testing.T) {
+	ctrl, ctx := gomock.WithContext(context.Background(), t)
+
+	instanceName, err := digest.NewInstanceName("")
+	require.NoError(t, err)
+	digestFunction, err := instanceName.GetDigestFunction(remoteexecution.DigestFunction_SHA256, 0)
+	require.NoError(t, err)
+	digestGenerator := digestFunction.NewGenerator(int64(len(TestData)))
+	digestGenerator.Write([]byte(TestData))
+	blobDigest := digestGenerator.Sum()
+
+	uri := "https://example.com/blob.tar.gz"
+	request := &remoteasset.FetchBlobRequest{
+		InstanceName:   "",
+		Uris:           []string{uri},
+		DigestFunction: remoteexecution.DigestFunction_SHA256,
+	}
+	_, refDigest, err := storage.ProtoSerialise(storage.NewAssetReference([]string{uri}, []*remoteasset.Qualifier{}), digestFunction)
+	require.NoError(t, err)
+
+	casBlobAccess := mock.NewMockBlobAccess(ctrl)
+	backend := mock.NewMockBlobAccess(ctrl)
+	assetStore := storage.NewBlobAccessAssetStore(backend, 16*1024*1024)
+	roundTripper := mock.NewMockRoundTripper(ctrl)
+	httpFetcher := fetch.NewHTTPFetcher(&http.Client{Transport: roundTripper}, casBlobAccess)
+	cachingFetcher := fetch.NewCachingFetcher(httpFetcher, assetStore)
+
+	firstGet := backend.EXPECT().Get(ctx, refDigest).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
+	firstRoundTrip := roundTripper.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{
+		Status:        "200 Success",
+		StatusCode:    http.StatusOK,
+		Body:          io.NopCloser(bytes.NewBufferString(TestData)),
+		ContentLength: int64(len(TestData)),
+		Header:        http.Header{"Cache-Control": []string{"max-age=60, No-Store"}},
+	}, nil).After(firstGet)
+	casBlobAccess.EXPECT().Put(gomock.Any(), blobDigest, gomock.Any()).Return(nil).After(firstRoundTrip)
+
+	response, err := cachingFetcher.FetchBlob(ctx, request)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(response.BlobDigest, blobDigest.GetProto()))
+
+	secondGet := backend.EXPECT().Get(ctx, refDigest).Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
+	secondRoundTrip := roundTripper.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{
+		Status:        "200 Success",
+		StatusCode:    http.StatusOK,
+		Body:          io.NopCloser(bytes.NewBufferString(TestData)),
+		ContentLength: int64(len(TestData)),
+		Header:        http.Header{"Cache-Control": []string{"no-store"}},
+	}, nil).After(secondGet)
+	casBlobAccess.EXPECT().Put(gomock.Any(), blobDigest, gomock.Any()).Return(nil).After(secondRoundTrip)
+
+	response, err = cachingFetcher.FetchBlob(ctx, request)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(response.BlobDigest, blobDigest.GetProto()))
 }
 
 func TestFetchDirectoryVolatileQualifiersIgnored(t *testing.T) {
@@ -373,7 +432,7 @@ func TestFetchDirectoryVolatileQualifiersIgnored(t *testing.T) {
 		Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
 	mockFetcher.
 		EXPECT().
-		FetchDirectory(ctx, req1).
+		FetchDirectory(gomock.Any(), req1).
 		After(getMiss).
 		Return(&remoteasset.FetchDirectoryResponse{
 			Status:              status.New(codes.OK, "fetched").Proto(),
@@ -413,7 +472,7 @@ func TestFetchDirectoryVolatileQualifiersIgnored(t *testing.T) {
 		Return(buffer.NewBufferFromError(status.Error(codes.NotFound, "miss")))
 	mockFetcher.
 		EXPECT().
-		FetchDirectory(ctx, req3).
+		FetchDirectory(gomock.Any(), req3).
 		After(getMiss).
 		Return(&remoteasset.FetchDirectoryResponse{
 			Status:              status.New(codes.OK, "fetched").Proto(),
